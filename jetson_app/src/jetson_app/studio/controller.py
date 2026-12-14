@@ -240,12 +240,13 @@ class StudioController:
             self._require_idle("학습")
             if not self._collector.state()["has_data"]:
                 raise StudioError("수집한 데이터가 없습니다. 먼저 3단계에서 수집하세요.")
-            config = wizard.save_config(self._workspace, tags)
+            directory = self._collector.current_dir
+            # 설정의 격자 간격은 수집본의 실제 record 간격(100ms, 10ms 등)을 따른다
+            config = wizard.save_config(self._workspace, tags, wizard.measure_interval_ms(directory))
             self._config = config
             self._reset_model_locked()                       # 실패하면 4단계에 남도록 먼저 표시한다
             self._training = True
             self._error = None
-            directory = self._collector.current_dir
 
         def _run() -> None:
             try:

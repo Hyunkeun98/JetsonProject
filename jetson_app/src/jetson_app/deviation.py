@@ -25,7 +25,7 @@ _MAD_TO_SIGMA = 1.4826         # 중앙값 절대편차 -> 표준편차 환산(�
 _AUTO_MOVE_RANGE_FRACTION = 1e-4   # 자동 움직임 기준: 값 전체 범위의 1e-4 ...
 _AUTO_MOVE_RANGE_NOISE_TIMES = 100  # ... 와 대기 잡음의 100배 중 큰 쪽
 _MIN_SIGMA = 1e-12
-_MIN_FIT_STEPS = 100
+_MIN_FIT_STEPS = 100   # 아주 짧은 설정을 위한 하한. 실제 필요량은 아래 4×(기준+대기) 초로 간격에 맞춰 늘어난다
 
 
 def derive_steps(interval_ms: int, baseline_seconds: float, settle_seconds: float) -> dict[str, int]:

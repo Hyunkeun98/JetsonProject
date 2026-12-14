@@ -416,3 +416,12 @@ def test_make_train_fn_passes_groups_to_the_artifact(tmp_path: Path):
     train_fn(_state_samples(400, state_for=lambda i: float((i // 10) % 2)))
 
     assert load_artifact(model_path).groups == groups
+
+
+def test_min_regime_samples_follows_interval():
+    from jetson_app.training import min_regime_samples
+
+    # 상태별 오차 통계에 필요한 최소 표본은 "약 10초": 100ms 100개, 10ms 1000개, 간격 정보 없음은 100개.
+    assert min_regime_samples(100) == 100
+    assert min_regime_samples(10) == 1000
+    assert min_regime_samples(0) == 100

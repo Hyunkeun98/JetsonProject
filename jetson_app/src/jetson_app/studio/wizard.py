@@ -8,22 +8,60 @@ from pathlib import Path
 import yaml
 
 from ..config import ConfigError, EquipmentConfig, load_equipment_config
+from ..datalist_to_config import suggest_interval_ms
 from ..deviation_suggest import _signal_name, analyze_tags  # 신호 이름 규칙을 CLI 추천과 똑같이 맞춘다
 from ..replay import ReplayError
+from ..timeparse import parse_dx1_timestamp
 from .errors import StudioError
 
 SETTINGS_FILE = "studio.json"
-DEFAULT_MIN_SAMPLES = 3000      # 설정 파일 형식상 필요한 값. 이 화면은 수집본으로 학습하므로 쓰이지 않는다
+DEFAULT_MIN_SECONDS = 300       # 설정 파일 형식상 필요한 값. 이 화면은 수집본으로 학습하므로 쓰이지 않는다
+DEFAULT_INTERVAL_MS = 100       # 수집본에서 간격을 재지 못했을 때
+WINDOW_SECONDS = 3
+INTERVAL_SAMPLE_RECORDS = 2000  # 간격을 잴 때 파일마다 앞에서부터 읽는 record 수(큰 수집본도 빨리 끝나게)
 NO_CONNECTION = "먼저 1단계에서 연결 정보를 저장하세요."
 _EQUIPMENT_ID = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 _HOST = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def measure_interval_ms(data_dir, max_records_per_file: int = INTERVAL_SAMPLE_RECORDS) -> int:
+    """수집 폴더의 record 간격(파일마다 연속한 timestamp 차이의 중앙값, 10ms 단위)을 잰다.
+    DX1 수집 주기(100ms, 10ms 등)를 설정에 그대로 쓰기 위해서다. 못 재면 100ms."""
+    intervals: list = []
+    try:
+        files = sorted(p for p in Path(data_dir).iterdir() if p.suffix in (".json", ".jsonl"))
+    except (OSError, TypeError):   # 폴더가 없거나 경로가 None
+        return DEFAULT_INTERVAL_MS
+    for file in files:
+        previous, seen = None, 0
+        try:
+            with file.open(encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        records = json.loads(line).get("records")
+                    except (ValueError, AttributeError):
+                        continue
+                    if not isinstance(records, list):
+                        continue
+                    for record in records:
+                        stamp = parse_dx1_timestamp(record.get("timestamp")) if isinstance(record, dict) else None
+                        if stamp is not None:
+                            if previous is not None and stamp > previous:
+                                intervals.append((stamp - previous) / 1e6)
+                            previous = stamp
+                        seen += 1
+                    if seen >= max_records_per_file:
+                        break
+        except OSError:
+            continue
+    return suggest_interval_ms(intervals) or DEFAULT_INTERVAL_MS
 
 
 def analyze(data_dir: str) -> dict:
     """데이터 폴더의 숫자 태그를 분석해 화면에 보여 줄 표를 만든다. 폴더는 읽기만 한다."""
     path = Path(str(data_dir).strip().strip('"').strip("'").strip())
     try:
-        reports = analyze_tags(path)
+        reports = analyze_tags(path, interval_ms=measure_interval_ms(path))
     except (ReplayError, OSError, ValueError) as e:
         raise StudioError(str(e)) from e
     return {
@@ -137,7 +175,7 @@ def _config_path(workspace, equipment_id: str) -> Path:
     return Path(workspace) / "configs" / f"{equipment_id}.yaml"
 
 
-def _config_dict(settings: dict, tags: list) -> dict:
+def _config_dict(settings: dict, tags: list, interval_ms: int) -> dict:
     used = set()
     signals = {_signal_name(tag, used): tag for tag in tags}
     eid = settings["equipment_id"]
@@ -149,14 +187,15 @@ def _config_dict(settings: dict, tags: list) -> dict:
             "command_topic": f"jetson/{eid}/cmd",
         },
         "deviation": {"signals": signals},
-        "resample_interval_ms": 100,
+        # 길이는 초로 적어 수집 주기(100ms, 10ms)가 달라도 같은 시간 길이가 되게 한다
+        "resample_interval_ms": interval_ms,
         "max_lateness_ms": 500,
-        "window_size": 30,
-        "calibration": {"max_duration": "7d", "min_samples": DEFAULT_MIN_SAMPLES},
+        "window_seconds": WINDOW_SECONDS,
+        "calibration": {"max_duration": "7d", "min_seconds": DEFAULT_MIN_SECONDS},
     }
 
 
-def save_config(workspace, tags) -> EquipmentConfig:
+def save_config(workspace, tags, interval_ms: int = DEFAULT_INTERVAL_MS) -> EquipmentConfig:
     """저장된 연결 정보와 고른 태그로 설정 YAML을 만들어 기존 로더로 검증한 뒤에만 저장한다."""
     settings = load_settings(workspace)
     if settings is None:
@@ -172,7 +211,8 @@ def save_config(workspace, tags) -> EquipmentConfig:
     final.parent.mkdir(parents=True, exist_ok=True)
     tmp = final.with_name(f".{final.name}.tmp")
     tmp.write_text(
-        yaml.safe_dump(_config_dict(settings, chosen), allow_unicode=True, sort_keys=False), encoding="utf-8"
+        yaml.safe_dump(_config_dict(settings, chosen, interval_ms), allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
     )
     try:
         config = load_equipment_config(tmp)

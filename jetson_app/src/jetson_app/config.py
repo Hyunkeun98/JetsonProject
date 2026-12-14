@@ -143,6 +143,29 @@ def _positive_int(value: object, label: str) -> int:
     return value
 
 
+def seconds_to_steps(seconds: float, interval_ms: int) -> int:
+    """초 단위 길이를 격자 스텝 수로 바꾼다(최소 1). 100ms든 10ms든 같은 시간 길이를 뜻하게 한다."""
+    return max(1, round(seconds * 1000 / interval_ms))
+
+
+def _steps_or_seconds(
+    raw: dict, steps_key: str, seconds_key: str, label: str, interval_ms: int, default: int | None
+) -> int:
+    """스텝 키와 초 키 중 하나를 읽어 스텝 수로 돌려준다. 둘 다 있으면 오류, 둘 다 없으면 default
+    (default가 None이면 필수 값 누락 오류)."""
+    has_steps, has_seconds = steps_key in raw, seconds_key in raw
+    prefix = f"{label}." if label else ""
+    if has_steps and has_seconds:
+        raise ConfigError(f"use either {prefix}{steps_key} or {prefix}{seconds_key}, not both")
+    if has_seconds:
+        return seconds_to_steps(_positive_number(raw[seconds_key], f"{prefix}{seconds_key}"), interval_ms)
+    if has_steps:
+        return _positive_int(raw[steps_key], f"{prefix}{steps_key}")
+    if default is None:
+        raise ConfigError(f"missing required field: {prefix}{steps_key} (or {prefix}{seconds_key})")
+    return default
+
+
 def _parse_groups(raw: object) -> tuple[GroupConfig, ...]:
     if not isinstance(raw, dict) or not raw:
         raise ConfigError("groups must be a non-empty mapping")
@@ -214,7 +237,7 @@ def _model_input_tags(groups: tuple[GroupConfig, ...], context_tags: tuple[str, 
     return tuple(ordered)
 
 
-_DEVIATION_OPTIONS = {"baseline_seconds", "settle_seconds", "margin", "confirm_steps", "signals"}
+_DEVIATION_OPTIONS = {"baseline_seconds", "settle_seconds", "margin", "confirm_steps", "confirm_seconds", "signals"}
 
 
 def _positive_number(value: object, label: str) -> float:
@@ -223,7 +246,7 @@ def _positive_number(value: object, label: str) -> float:
     return float(value)
 
 
-def _parse_deviation(raw: object, taken_names: set[str]) -> DeviationConfig:
+def _parse_deviation(raw: object, taken_names: set[str], interval_ms: int) -> DeviationConfig:
     if not isinstance(raw, dict):
         raise ConfigError("deviation section must be a mapping")
     unknown = set(raw) - _DEVIATION_OPTIONS
@@ -262,26 +285,30 @@ def _parse_deviation(raw: object, taken_names: set[str]) -> DeviationConfig:
             raw.get("settle_seconds", DEFAULT_DEVIATION_SETTLE_SECONDS), "deviation.settle_seconds"
         ),
         margin=_positive_number(raw.get("margin", DEFAULT_DEVIATION_MARGIN), "deviation.margin"),
-        confirm_steps=_positive_int(
-            raw.get("confirm_steps", DEFAULT_DEVIATION_CONFIRM_STEPS), "deviation.confirm_steps"
+        confirm_steps=_steps_or_seconds(
+            raw, "confirm_steps", "confirm_seconds", "deviation", interval_ms, DEFAULT_DEVIATION_CONFIRM_STEPS
         ),
     )
 
 
-def _parse_alarm(raw: object) -> AlarmConfig:
+def _parse_alarm(raw: object, interval_ms: int) -> AlarmConfig:
     if not isinstance(raw, dict):
         raise ConfigError("alarm section must be a mapping")
     threshold = raw.get("threshold", DEFAULT_THRESHOLD)
     if not isinstance(threshold, (int, float)) or isinstance(threshold, bool) or threshold <= 0:
         raise ConfigError("alarm.threshold must be a positive number")
-    confirm_steps = _positive_int(raw.get("confirm_steps", DEFAULT_CONFIRM_TICKS), "alarm.confirm_steps")
+    confirm_steps = _steps_or_seconds(
+        raw, "confirm_steps", "confirm_seconds", "alarm", interval_ms, DEFAULT_CONFIRM_TICKS
+    )
     return AlarmConfig(threshold=float(threshold), confirm_steps=confirm_steps)
 
 
-def _parse_training(raw: object) -> TrainingConfig:
+def _parse_training(raw: object, interval_ms: int) -> TrainingConfig:
     if not isinstance(raw, dict):
         raise ConfigError("training section must be a mapping")
-    max_samples = _positive_int(raw.get("max_samples", DEFAULT_MAX_TRAINING_SAMPLES), "training.max_samples")
+    max_samples = _steps_or_seconds(
+        raw, "max_samples", "max_seconds", "training", interval_ms, DEFAULT_MAX_TRAINING_SAMPLES
+    )
     epochs = _positive_int(raw.get("epochs", DEFAULT_EPOCHS), "training.epochs")
     return TrainingConfig(max_samples=max_samples, epochs=epochs)
 
@@ -300,7 +327,7 @@ def load_equipment_config(path: str | Path) -> EquipmentConfig:
     if not isinstance(data, dict):
         raise ConfigError("config file must contain a YAML mapping")
 
-    for field in ("equipment_id", "mqtt", "resample_interval_ms", "window_size", "calibration"):
+    for field in ("equipment_id", "mqtt", "resample_interval_ms", "calibration"):
         if field not in data:
             raise ConfigError(f"missing required field: {field}")
 
@@ -343,37 +370,37 @@ def load_equipment_config(path: str | Path) -> EquipmentConfig:
         groups = ()
         context_tags = ()
         tags = ()
-    taken_names = {g.name for g in groups} or ({"all"} if tags else set())
-    deviation = _parse_deviation(data["deviation"], taken_names) if "deviation" in data else None
-
     resample_interval_ms = data["resample_interval_ms"]
     if not isinstance(resample_interval_ms, int) or isinstance(resample_interval_ms, bool) or resample_interval_ms <= 0:
         raise ConfigError("resample_interval_ms must be a positive integer")
 
-    window_size = data["window_size"]
-    if not isinstance(window_size, int) or isinstance(window_size, bool) or window_size <= 0:
-        raise ConfigError("window_size must be a positive integer")
+    # 길이 값은 스텝 수(window_size 등) 또는 초(window_seconds 등)로 적을 수 있다. 초는 간격 검증 뒤에 바꾼다.
+    taken_names = {g.name for g in groups} or ({"all"} if tags else set())
+    deviation = (
+        _parse_deviation(data["deviation"], taken_names, resample_interval_ms) if "deviation" in data else None
+    )
+
+    window_size = _steps_or_seconds(data, "window_size", "window_seconds", "", resample_interval_ms, None)
 
     max_lateness_ms = data.get("max_lateness_ms", DEFAULT_MAX_LATENESS_MS)
     if not isinstance(max_lateness_ms, int) or isinstance(max_lateness_ms, bool) or max_lateness_ms < 0:
         raise ConfigError("max_lateness_ms must be a non-negative integer")
 
-    alarm = _parse_alarm(data["alarm"]) if "alarm" in data else AlarmConfig()
-    training = _parse_training(data["training"]) if "training" in data else TrainingConfig()
+    alarm = _parse_alarm(data["alarm"], resample_interval_ms) if "alarm" in data else AlarmConfig()
+    training = _parse_training(data["training"], resample_interval_ms) if "training" in data else TrainingConfig()
 
     calibration_section = data["calibration"]
     if not isinstance(calibration_section, dict):
         raise ConfigError("calibration section must be a mapping")
 
-    for field in ("max_duration", "min_samples"):
-        if field not in calibration_section:
-            raise ConfigError(f"missing required field: calibration.{field}")
+    if "max_duration" not in calibration_section:
+        raise ConfigError("missing required field: calibration.max_duration")
 
     max_duration = parse_duration(str(calibration_section["max_duration"]))
 
-    min_samples = calibration_section["min_samples"]
-    if not isinstance(min_samples, int) or isinstance(min_samples, bool) or min_samples <= 0:
-        raise ConfigError("calibration.min_samples must be a positive integer")
+    min_samples = _steps_or_seconds(
+        calibration_section, "min_samples", "min_seconds", "calibration", resample_interval_ms, None
+    )
 
     return EquipmentConfig(
         equipment_id=data["equipment_id"],

@@ -152,3 +152,42 @@ def test_wildcard_topics_that_are_valid_are_accepted(tmp_path):
     saved = wizard.save_connection(tmp_path, _connection(subscribe_topics=["dx1/#", "dx1/+/Axis"]))
 
     assert saved["topics"] == ["dx1/#", "dx1/+/Axis"]
+
+
+def _write_stamped(directory, step_seconds, n, name="DX_A.json"):
+    directory.mkdir(parents=True, exist_ok=True)
+    records = [{"timestamp": _timestamp(k * step_seconds), "m:pos": 1.0} for k in range(n)]
+    (directory / name).write_text(json.dumps({"records": records}) + "\n", encoding="utf-8")
+
+
+def test_measure_interval_ms_reads_10ms_data(tmp_path):
+    _write_stamped(tmp_path / "d", 0.01, 50)
+    assert wizard.measure_interval_ms(tmp_path / "d") == 10
+
+
+def test_measure_interval_ms_reads_100ms_data(tmp_path):
+    _write_stamped(tmp_path / "d", 0.1, 50)
+    assert wizard.measure_interval_ms(tmp_path / "d") == 100
+
+
+@pytest.mark.parametrize("case", ["one_record", "empty", "broken"])
+def test_measure_interval_ms_falls_back_to_100(tmp_path, case):
+    d = tmp_path / "d"
+    if case == "one_record":
+        _write_stamped(d, 0.01, 1)
+    elif case == "empty":
+        d.mkdir()
+    else:
+        d.mkdir()
+        (d / "DX_A.json").write_text('{"records":[{"timestamp":"nope"},{"timestamp":"x"}]}\nnot json\n', encoding="utf-8")
+    assert wizard.measure_interval_ms(d) == 100
+
+
+def test_save_config_uses_interval_and_seconds_keys(tmp_path):
+    wizard.save_connection(tmp_path, _connection())
+
+    config = wizard.save_config(tmp_path, ["m:pos"], interval_ms=10)
+
+    assert config.resample_interval_ms == 10 and config.window_size == 300
+    text = (tmp_path / "configs" / "nx5.yaml").read_text(encoding="utf-8")
+    assert "window_seconds" in text and "window_size" not in text

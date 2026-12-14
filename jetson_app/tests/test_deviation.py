@@ -204,3 +204,10 @@ def test_fit_rejects_signal_that_never_deviates_while_idle():
 
     with pytest.raises(ValueError, match="전혀 변하지"):
         fit_deviation(_samples([5.0] * 1000), config, interval_ms=100)
+
+
+def test_fit_minimum_length_is_in_seconds_so_10ms_needs_ten_times_the_samples():
+    # 필요한 길이는 4×(기준 1.0초 + 대기 0.5초) = 6초: 100ms에서는 60개(하한 100), 10ms에서는 600개.
+    with pytest.raises(ValueError, match="600"):
+        fit_deviation(_samples(_noise(599)), _config(), interval_ms=10)
+    fit_deviation(_samples(_noise(600)), _config(), interval_ms=10)

@@ -8,7 +8,7 @@ from torch import nn
 
 from .artifact_paths import model_artifact_path, state_marker_path  # noqa: F401  (기존 import 경로 유지)
 from .calibration import CalibrationSample, TrainFn
-from .config import DEFAULT_EPOCHS, DEFAULT_MAX_TRAINING_SAMPLES, EquipmentConfig
+from .config import DEFAULT_EPOCHS, DEFAULT_MAX_TRAINING_SAMPLES, EquipmentConfig, seconds_to_steps
 from .deviation import deviation_artifact_path, make_deviation_train_fn
 from .model import AnomalyGRU
 from .tag_stats import compute_normalization_stats, detect_tag_types, type_indices
@@ -19,8 +19,16 @@ DEFAULT_NUM_LAYERS = 2
 DEFAULT_LEARNING_RATE = 1e-3
 DEFAULT_BATCH_SIZE = 64
 # 동작(ON)/대기(OFF) 상태별 정상 오차 통계를 믿으려면 최소한 이만큼의 표본이 필요하다
-# (100ms 격자에서 약 10초). 모자라면 그 상태는 전체 통계로 대체한다.
+# (100ms 격자에서 100개 = 약 10초). 모자라면 그 상태는 전체 통계로 대체한다.
 MIN_REGIME_SAMPLES = 100
+MIN_REGIME_SECONDS = 10.0
+
+
+def min_regime_samples(interval_ms: int) -> int:
+    """격자 간격에 맞춘 최소 표본 수(10초). 간격 정보가 없으면(0) 예전 값 100."""
+    if interval_ms <= 0:
+        return MIN_REGIME_SAMPLES
+    return seconds_to_steps(MIN_REGIME_SECONDS, interval_ms)
 
 
 @dataclass(frozen=True)
@@ -122,7 +130,9 @@ def train_model(
 
     errors = compute_raw_errors(model, X, y, tags, continuous_indices, binary_indices, batch_size)
     error_stats = _error_stats_from(errors)
-    regime_error_stats, fallbacks = compute_regime_error_stats(errors, state_values, groups)
+    regime_error_stats, fallbacks = compute_regime_error_stats(
+        errors, state_values, groups, min_samples=min_regime_samples(resample_interval_ms)
+    )
     if fallbacks:
         shown = ", ".join(fallbacks[:10])
         more = f" 외 {len(fallbacks) - 10}건" if len(fallbacks) > 10 else ""
