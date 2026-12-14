@@ -5,3 +5,4 @@ model_data/
 __pycache__/
 *.pyc
 .superpowers/
+etc/
