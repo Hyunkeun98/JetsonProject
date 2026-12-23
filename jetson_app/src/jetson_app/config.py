@@ -95,6 +95,51 @@ class DeviationConfig:
     confirm_steps: int = DEFAULT_DEVIATION_CONFIRM_STEPS
 
 
+DEFAULT_PROC_PAD_SECONDS = 0.5
+DEFAULT_PROC_ALIGN_SECONDS = 0.3
+DEFAULT_PROC_WAIT_TIMEOUT_SECONDS = 5.0
+
+
+@dataclass(frozen=True)
+class ProcessSpec:
+    """공정 단위 판정 대상 하나: 공정 신호(state_tag)와 그 공정의 축 Pos/Vel/Trq 태그.
+    label_column은 학습용 라벨 표에서 이 공정의 정상/이상이 적힌 열 이름이다."""
+
+    name: str
+    state_tag: str
+    pos_tag: str
+    vel_tag: str
+    trq_tag: str
+    label_column: str
+    margin_summary: float
+    margin_spike: float
+
+    @property
+    def axis_tags(self) -> tuple[str, str, str]:
+        return (self.pos_tag, self.vel_tag, self.trq_tag)
+
+
+@dataclass(frozen=True)
+class ProcessDetectorConfig:
+    """공정이 끝날 때마다 공정 구간(원본 10 ms)을 통계 정상 모델로 판정하는 검출기 설정.
+    리샘플러/GRU와 별개로 동작한다."""
+
+    publish_topic: str
+    processes: tuple[ProcessSpec, ...]
+    pad_s: float = DEFAULT_PROC_PAD_SECONDS
+    align_s: float = DEFAULT_PROC_ALIGN_SECONDS
+    wait_timeout_s: float = DEFAULT_PROC_WAIT_TIMEOUT_SECONDS
+
+    @property
+    def tags(self) -> tuple[str, ...]:
+        out: list[str] = []
+        for p in self.processes:
+            for tag in (p.state_tag,) + p.axis_tags:
+                if tag not in out:
+                    out.append(tag)
+        return tuple(out)
+
+
 @dataclass(frozen=True)
 class EquipmentConfig:
     equipment_id: str
@@ -116,12 +161,20 @@ class EquipmentConfig:
     score_exclude_tags: tuple[str, ...] = ()
     # GRU와 별개로 신호의 기준값 이탈로 점수를 내는 설정. 없으면 None.
     deviation: DeviationConfig | None = None
+    # 공정 단위 통계 정상 모델 검출기 설정. 없으면 None(기존 동작 그대로).
+    process_detector: ProcessDetectorConfig | None = None
 
     @property
     def all_tags(self) -> tuple[str, ...]:
-        """구독/리샘플링할 태그 전체: GRU 입력 태그(tags)와 기준값 이탈 신호의 태그."""
+        """구독/리샘플링할 태그 전체: GRU 입력 태그(tags), 기준값 이탈 신호의 태그, 공정 검출기 태그."""
         extra = tuple(s.tag for s in self.deviation.signals) if self.deviation else ()
-        return self.tags + tuple(t for t in extra if t not in self.tags)
+        if self.process_detector:
+            extra += self.process_detector.tags
+        out = list(self.tags)
+        for t in extra:
+            if t not in out:
+                out.append(t)
+        return tuple(out)
 
     def resolved_groups(self) -> tuple[GroupConfig, ...]:
         """groups가 있으면 그대로, 평면 tags 설정이면 상태 태그 없는 단일 그룹 'all'.
@@ -291,6 +344,55 @@ def _parse_deviation(raw: object, taken_names: set[str], interval_ms: int) -> De
     )
 
 
+_PROC_OPTIONS = {"publish_topic", "processes", "pad_s", "align_s", "wait_timeout_s"}
+_PROC_FIELDS = ("name", "state_tag", "pos_tag", "vel_tag", "trq_tag", "label_column")
+
+
+def _parse_process_detector(raw: object, subscribe_topics: tuple[str, ...]) -> ProcessDetectorConfig:
+    if not isinstance(raw, dict):
+        raise ConfigError("process_detector section must be a mapping")
+    unknown = set(raw) - _PROC_OPTIONS
+    if unknown:
+        raise ConfigError(f"process_detector: unknown option {sorted(unknown)}")
+    topic = raw.get("publish_topic")
+    if not isinstance(topic, str) or not topic:
+        raise ConfigError("process_detector.publish_topic must be a non-empty string")
+    if topic in subscribe_topics:
+        raise ConfigError("process_detector.publish_topic must not be one of mqtt.subscribe_topics")
+    items = raw.get("processes")
+    if not isinstance(items, list) or not items:
+        raise ConfigError("process_detector.processes must be a non-empty list")
+    specs: list[ProcessSpec] = []
+    names: set[str] = set()
+    for idx, body in enumerate(items):
+        if not isinstance(body, dict):
+            raise ConfigError(f"process_detector.processes[{idx}] must be a mapping")
+        values = {}
+        for field in _PROC_FIELDS:
+            v = body.get(field)
+            if not isinstance(v, str) or not v:
+                raise ConfigError(f"process_detector.processes[{idx}].{field} must be a non-empty string")
+            values[field] = v
+        if values["name"] in names:
+            raise ConfigError(f"process_detector: process name '{values['name']}' is listed more than once")
+        names.add(values["name"])
+        label = f"process_detector '{values['name']}'"
+        specs.append(ProcessSpec(
+            margin_summary=_positive_number(body.get("margin_summary", 1.0), f"{label}: margin_summary"),
+            margin_spike=_positive_number(body.get("margin_spike", 1.0), f"{label}: margin_spike"),
+            **values,
+        ))
+    return ProcessDetectorConfig(
+        publish_topic=topic,
+        processes=tuple(specs),
+        pad_s=_positive_number(raw.get("pad_s", DEFAULT_PROC_PAD_SECONDS), "process_detector.pad_s"),
+        align_s=_positive_number(raw.get("align_s", DEFAULT_PROC_ALIGN_SECONDS), "process_detector.align_s"),
+        wait_timeout_s=_positive_number(
+            raw.get("wait_timeout_s", DEFAULT_PROC_WAIT_TIMEOUT_SECONDS), "process_detector.wait_timeout_s"
+        ),
+    )
+
+
 def _parse_alarm(raw: object, interval_ms: int) -> AlarmConfig:
     if not isinstance(raw, dict):
         raise ConfigError("alarm section must be a mapping")
@@ -402,6 +504,12 @@ def load_equipment_config(path: str | Path) -> EquipmentConfig:
         calibration_section, "min_samples", "min_seconds", "calibration", resample_interval_ms, None
     )
 
+    process_detector = (
+        _parse_process_detector(data["process_detector"], tuple(subscribe_topics))
+        if "process_detector" in data
+        else None
+    )
+
     return EquipmentConfig(
         equipment_id=data["equipment_id"],
         subscribe_topics=tuple(subscribe_topics),
@@ -418,4 +526,5 @@ def load_equipment_config(path: str | Path) -> EquipmentConfig:
         context_tags=context_tags,
         score_exclude_tags=score_exclude_tags,
         deviation=deviation,
+        process_detector=process_detector,
     )

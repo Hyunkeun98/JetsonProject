@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -23,7 +24,12 @@ from .deviation import (
     load_deviation_artifact,
 )
 from .engine_types import ActiveModelHolder
+import paho.mqtt.client as mqtt
+
 from .mqtt_subscriber import MqttRecordSubscriber, Record
+from .process_detector import ProcessDetector, ProcessDetectorWorker
+from .procmodel import load_models
+from .procmodel import model_path as procmodel_path
 from .publisher import ResultPublisher
 from .resampler import EventTimeResampler
 from .score_history import HistoryRecordingPublisher, ScoreHistory
@@ -48,6 +54,8 @@ class Pipeline:
     deviation_holder: ActiveModelHolder
     # 웹 화면용 점수 이력. build_pipeline(history_seconds=0)이면 None이다.
     history: ScoreHistory | None = None
+    # 공정 단위 검출기 작업 스레드(설정에 process_detector가 없으면 None).
+    process_worker: ProcessDetectorWorker | None = None
 
 
 def build_pipeline(
@@ -65,15 +73,22 @@ def build_pipeline(
     )
     sliding_window = SlidingWindow(config.window_size)
 
+    process_worker = None
+
     def on_record(record: Record) -> None:
         # 리샘플러가 이 record로 새로 확정한 격자 칸들을 처리 스레드의 큐로 넘긴다.
         # MQTT 스레드는 큐에 넣기만 하고, 점수 계산은 처리 스레드가 한다.
+        # 공정 검출기는 리샘플링 전 원본 record(10 ms)를 자기 스레드의 큐로 받는다.
+        if process_worker is not None:
+            process_worker.submit(record)
         snapshotter.submit(resampler.add(record))
 
     mqtt_subscriber = MqttRecordSubscriber(config, on_record=on_record)
     result_publisher = ResultPublisher(
         client=mqtt_subscriber.client, publish_topic=config.publish_topic
     )
+    if config.process_detector is not None:
+        process_worker = build_process_worker(config, model_dir, mqtt_subscriber.client)
 
     buffer_path = Path(calibration_dir) / f"{config.equipment_id}.jsonl"
     # 잘못된 --calibration-dir이 백그라운드 스레드가 아니라 기동 시점에 드러나도록
@@ -205,4 +220,27 @@ def build_pipeline(
         command_subscriber=command_subscriber,
         deviation_holder=deviation_holder,
         history=history,
+        process_worker=process_worker,
     )
+
+
+def build_process_worker(config: EquipmentConfig, model_dir: str | Path, client) -> ProcessDetectorWorker:
+    """공정 검출기 작업 스레드. 정상 기준 파일이 없거나 읽을 수 없으면 판정 없이 경고만 남긴다."""
+    pd = config.process_detector
+    path = procmodel_path(model_dir, config.equipment_id)
+    models: dict = {}
+    if path.exists():
+        try:
+            models = load_models(path)
+            print(f"[build_pipeline] 공정 정상 기준을 불러왔습니다: {path} ({', '.join(models)})")
+        except Exception as e:
+            print(f"[build_pipeline] 공정 정상 기준 파일을 읽지 못해 공정 판정을 하지 않습니다: {e}")
+    else:
+        print(f"[build_pipeline] 공정 정상 기준 파일이 없어 공정 판정을 하지 않습니다: {path}")
+
+    def publish(rec: dict) -> None:
+        result = client.publish(pd.publish_topic, json.dumps({"records": [rec]}, ensure_ascii=False))
+        if result.rc != mqtt.MQTT_ERR_SUCCESS:
+            print(f"[process_detector] 발행 실패 (rc={result.rc}): topic={pd.publish_topic}")
+
+    return ProcessDetectorWorker(ProcessDetector(pd, models), publish)

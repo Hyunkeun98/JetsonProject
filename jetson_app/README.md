@@ -536,6 +536,40 @@ GRU(다음 값 예측)와 **별개의** 점수 방식이다. 평소엔 거의 �
 | 정상인데 알람이 난다 | 학습에 없던 정상 동작이 있다. 정상 데이터를 더 모아 재학습, 또는 `margin`↑ / `confirm_steps` 2 |
 | 충격을 줬는데 점수가 안 오른다 | 라벨 시각 어긋남을 먼저 확인, 그다음 신호가 맞는지(`jetson-deviation-suggest`), 충격이 너무 큰지(위 한계) |
 
+## 공정 단위 통계 정상 모델 (jetson-procmodel)
+
+공정 0(X), 4(Z), 9(CV)처럼 알람이 나는 공정마다, 그 공정의 축 Pos/Vel/Trq(원본 10 ms)를 정상 사이클들과 비교해
+**공정이 끝날 때마다** 정상/이상을 판정한다. 리샘플러·GRU와 별개로 돌고 torch/numpy가 필요 없다.
+설계: `docs/superpowers/specs/2026-12-23-process-detector-design.md`.
+
+- **설정**: 설비 YAML의 `process_detector` 절(공정마다 공정 신호, 축 태그 3개, 라벨 열 이름, 여유값). 예: `configs/nx5_servo.yaml`.
+- **라벨 표**(.xlsx 또는 .csv): 첫 열 run 폴더 이름, 공정 열(`공정0`/`공정4`/`공정9`)에 `정상`/`이상`/`미진행`.
+  선택 열 `학습 제외`에 그 run에서 쓰지 않을 사이클 번호(예: `1,10`)를 적는다(기계 상태가 이상했던 사이클 등).
+  `정상`인 (run, 공정)만 그 공정 학습에 쓴다. 다른 공정이 이상인 run도 그 공정이 정상이면 학습에 들어간다.
+- **학습**: `uv run jetson-procmodel train --config configs/nx5_servo.yaml --labels ../JSONData/JSONData정보_revb.xlsx --data-root ../JSONData --model-dir ../models`
+  → `<model-dir>/<equipment_id>.procmodel.json`. 새 정상 데이터를 모으면 폴더를 넣고 표에 한 줄 추가한 뒤 같은 명령으로 재학습한다.
+- **검증**: `train`과 같은 인자로 `validate`. 공정마다 정상 run을 하나씩 빼고 학습해 뺀 run의 오탐을 세고(처음 보는 날의 데이터를 흉내),
+  `이상` run 검출 수와 가장 낮은 비율을 출력한다. 여유값을 바꿀 때는 이 결과를 보고 정한다.
+- **기록 재생**: `uv run jetson-procmodel replay --config ... --model-dir ../models --run-dir ../JSONData/run9_zerror_2`.
+  기록을 메시지 도착 순서로 실시간 검출기에 흘려, 실제로 발행될 판정을 출력한다.
+- **실시간**: `jetson-app` 기동 시 설정에 `process_detector`가 있고 정상 기준 파일이 있으면 함께 돈다(없으면 경고만).
+  판정은 공정 끝 약 1~1.5초 뒤(AxisData가 약 1초 묶음으로 도착) `publish_topic`(NX5: `jetson/nx5/process`)으로 발행한다.
+
+발행 레코드(공정 1건 = 메시지 1개):
+
+| 필드 | 뜻 |
+|---|---|
+| `timestamp` / `jetson:proc_start` | 공정 끝 / 시작 (DX1 시각) |
+| `jetson:process` | 설정의 공정 이름(`proc0` 등) |
+| `jetson:status` | `ok` 또는 `insufficient`(축 데이터 빈틈 30 ms 초과·부족, 또는 공정 끝 `wait_timeout_s` 뒤까지 미도착 — 정상으로 보지 않음) |
+| `jetson:alarm` | `summary_ratio` 또는 `spike_ratio`가 1을 넘으면 true |
+| `jetson:summary_ratio` / `jetson:spike_ratio` | 점수 / (정상 기준 임계값 × 여유값). 요약 = 특징 9개(Trq 평균·이동 중 평균·최대·최소, Vel 최대·최소, Pos 최대·최소, 공정 길이) 이탈, 순간 튐 = 시점별 Trq 이탈 |
+| `jetson:top_feature` / `jetson:top_time_s` | 가장 크게 벗어난 특징과 공정 시작 기준 시점 |
+
+2026-12-23 NX5 데이터 검증(`validate`): 오탐 0/158(정상 run 하나씩 빼기), 검출 37/37(X 5, Z 3, CV 29).
+여유값은 이 데이터의 에러를 보고 정했고 공정 4(Z)는 여유가 작다(가장 낮은 검출 비율 1.08). 새 데이터가 생기면 다시 `validate`한다.
+첫 수신이 공정 도중이면 그 공정은 판정하지 않는다. 브로커에 새 토픽이 생기므로 Jetson 배포 때 `JETSON_SHARED.md` 7절에 알린다.
+
 ## 점수 그래프 화면
 
 그룹별 이상 점수와 임계값을 선 그래프로 본다(읽기 전용, 외부 라이브러리/CDN 없음). 설계: `../docs/superpowers/specs/2026-10-07-score-dashboard-design.md`.

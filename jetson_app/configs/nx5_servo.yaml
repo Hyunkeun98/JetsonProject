@@ -49,3 +49,33 @@ calibration:
 training:
   max_samples: 45000
   epochs: 20
+# 공정 단위 통계 정상 모델(리샘플러/GRU와 별개, 원본 10 ms). 공정이 끝날 때마다 판정해 publish_topic으로 발행한다.
+# 학습: jetson-procmodel train --config configs/nx5_servo.yaml --labels <JSONData정보.xlsx> --data-root <JSONData> --model-dir <models>
+# 여유값(margin_*)은 2026-12-23 검증(정상 run 하나씩 빼기 오탐 0, 이상 37/37)에서 정한 값. 새 데이터로 재확인할 것.
+process_detector:
+  publish_topic: jetson/nx5/process
+  processes:
+  - name: proc0
+    state_tag: NX5_ProcStart:U0_ProcStart
+    pos_tag: NX5_AxisData:AxX_Act_Pos
+    vel_tag: NX5_AxisData:AxX_Act_Vel
+    trq_tag: NX5_AxisData:AxX_Act_Trq
+    label_column: 공정0
+    margin_summary: 1.5
+    margin_spike: 1.7
+  - name: proc4
+    state_tag: NX5_ProcStart:U4_ProcStart
+    pos_tag: NX5_AxisData:AxZ_Act_Pos
+    vel_tag: NX5_AxisData:AxZ_Act_Vel
+    trq_tag: NX5_AxisData:AxZ_Act_Trq
+    label_column: 공정4
+    margin_summary: 1.5
+    margin_spike: 1.1
+  - name: proc9
+    state_tag: NX5_ProcStart:U9_ProcStart
+    pos_tag: NX5_AxisData:AxCV_Act_Pos
+    vel_tag: NX5_AxisData:AxCV_Act_Vel
+    trq_tag: NX5_AxisData:AxCV_Act_Trq
+    label_column: 공정9
+    margin_summary: 1.5
+    margin_spike: 1.2
